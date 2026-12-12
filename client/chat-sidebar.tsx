@@ -187,6 +187,7 @@ function TicketItem({ ticket, observation, direct, viewThreadId = null, threadTi
   const t = useT(), run = useAction();
   const cancelTicket = useRpc(superagentCancelTicketRpc), retryTicket = useRpc(superagentRetryTicketRpc), unsubscribe = useRpc(superagentUnsubscribeRpc);
   const terminal = TERMINAL_TICKET_STATUSES.includes(ticket.status);
+  const [retryBusy, setRetryBusy] = useState(false);
   const scopeThreadId = viewThreadId ?? ticket.threadId, following = scopeThreadId !== ticket.threadId;
   const subscribed = subscribesTo(ticket, scopeThreadId) && SUBSCRIBED_STATUSES.includes(ticket.status);
   const active = ACTIVE_TICKET_STATUSES.includes(ticket.status);
@@ -198,7 +199,7 @@ function TicketItem({ ticket, observation, direct, viewThreadId = null, threadTi
     ticket.profile || t("sidebar.ticket.defaultWorker"), ticket.provider,
     ticket.branchName ? t("sidebar.ticket.branch", { name: ticket.branchName }) : null,
     active && ticket.startedAt ? t("sidebar.ticket.runningFor", { elapsed: elapsedTime(ticket.startedAt, t) }) : relativeTime(ticket.updatedAt, t),
-    ticket.attempts > 1 ? t("sidebar.ticket.attempt", { count: ticket.attempts }) : null,
+    ticket.attemptHistory.length + 1 > 1 ? t("sidebar.ticket.attempt", { count: ticket.attemptHistory.length + 1 }) : null,
   ].filter(Boolean).join(" · ");
   const workerId = ticket.workerAgentId;
   return (
@@ -226,6 +227,15 @@ function TicketItem({ ticket, observation, direct, viewThreadId = null, threadTi
       </View>
       <CardMeta theme={theme} lines={3}>{meta}</CardMeta>
       {ticket.lastError ? <ExpandableText theme={theme} text={ticket.lastError} lines={2} color={theme.colors.statusDanger} /> : null}
+      {ticket.attemptHistory.length ? <View style={{ gap: space.xs }}>
+        <GroupLabel theme={theme}>{t("sidebar.ticket.history", { count: ticket.attemptHistory.length })}</GroupLabel>
+        {ticket.attemptHistory.map((attempt) => <View key={attempt.attempt} style={{ gap: 2, paddingLeft: space.sm }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: TYPE.caption.size }}>{t("sidebar.ticket.attempt", { count: attempt.attempt })} · {attempt.status}</Text>
+          {attempt.lastError ? <ExpandableText theme={theme} text={attempt.lastError} lines={2} color={theme.colors.statusDanger} /> : null}
+          {attempt.report ? <ExpandableText theme={theme} text={attempt.report} lines={2} /> : null}
+          {attempt.workerAgentId && navigation ? <Button theme={theme} size="xs" variant="ghost" icon="ArrowUpRight" label={t("sidebar.ticket.openSession")} onPress={() => navigation.openAgent({ agentId: attempt.workerAgentId! })} /> : null}
+        </View>)}
+      </View> : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
         {workerId && onInspectWorker ? <Button theme={theme} size="xs" variant="outline" icon="MessageSquare" label={t("sidebar.ticket.inspectSession")} onPress={() => onInspectWorker(workerId, ticket.title)} /> : null}
         {workerId && navigation ? <Button theme={theme} size="xs" variant={onInspectWorker ? "ghost" : "outline"} icon="ArrowUpRight" label={t("sidebar.ticket.openSession")} onPress={() => navigation.openAgent({ agentId: workerId })} /> : null}
@@ -236,7 +246,7 @@ function TicketItem({ ticket, observation, direct, viewThreadId = null, threadTi
             onPress={() => void run(following ? t("sidebar.ticket.unfollowed") : ticket.status === "waiting" && !followsOf(ticket).length ? t("sidebar.ticket.completed") : t("sidebar.ticket.directStopped"),
               () => unsubscribe({ threadId: scopeThreadId, ticketId: ticket.id }))} />
         ) : null}
-        {terminal && !readOnly ? <Button theme={theme} size="xs" variant="ghost" icon="RotateCcw" label={t("sidebar.ticket.retry")} onPress={() => void run(t("sidebar.ticket.redispatched"), () => retryTicket({ ticketId: ticket.id }))} /> : null}
+         {terminal && !readOnly ? <Button theme={theme} size="xs" variant="ghost" icon="RotateCcw" disabled={retryBusy} label={retryBusy ? t("sidebar.ticket.retrying") : t("sidebar.ticket.retry")} onPress={() => { if (retryBusy) return; setRetryBusy(true); void run(t("sidebar.ticket.redispatched"), () => retryTicket({ ticketId: ticket.id })).finally(() => setRetryBusy(false)); }} /> : null}
         {terminal && !readOnly && workerId ? <ConfirmButton theme={theme} size="xs" icon="Trash2" label={t("sidebar.ticket.cleanup")} confirmLabel={t("sidebar.ticket.cleanupConfirm")} onConfirm={() => void run(t("sidebar.ticket.cleanedUp"), () => cancelTicket({ ticketId: ticket.id }))} /> : null}
         {!terminal && !readOnly ? <ConfirmButton theme={theme} size="xs" label={t("sidebar.ticket.cancel")} confirmLabel={t("sidebar.ticket.cancelConfirm")} onConfirm={() => void run(t("sidebar.ticket.canceled"), () => cancelTicket({ ticketId: ticket.id }))} /> : null}
       </View>

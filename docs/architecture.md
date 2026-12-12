@@ -58,6 +58,8 @@ LLM 看门狗（独立推理，定时）── 巡检摘要 ──► nudge/inte
 
 ## 设计取舍与限制
 
+首批可靠性改动：关闭投机执行会记录拒绝裁决，不转为普通任务。插件注册运行入口前同步加载并校验状态；非法 JSON、结构异常及非 ENOENT 读取错误使加载失败，保留原文件。只有文件不存在允许空状态初始化。IM 引擎保存最近 2000 条带稳定消息 ID 的接收凭据，重复事件不再次触发工作。对话页支持标签显示名、UI 用户消息同线程重发和终态 Worker 新 attempt 历史；旧 Worker、日志和工作区保留。需求和后续候选见[可靠性 PRD](prd/superagent-reliability.md)，验证记录见[实施计划](plan/superagent-reliability.md)。
+
 - **上下文与记忆**。每轮重建上下文，包含当前批次、工单状态、线程历史存根（追加式保留，最多 40 条，超限一次裁到 24 条）和最近 8 条直通消息。Router 可在成功裁决时更新最多 12 条带触发 ID 的持久记忆。提示词布局面向前缀缓存：固定规则、消息头部与追加式线程历史构成跨轮字节稳定的最长公共前缀；summary、线程记忆与票据快照等每轮可变内容排在历史之后。缓存命中由推理服务统计。
 - **调用预算**。一轮最多 12 次回读，同一函数同一参数最多 3 次。插件限制回读文本总量。预算用完时，取消工具列表并要求模型给出裁决。准备、请求、回读和一次格式纠正共享同一截止时间，过期结果不能进入动作执行。
 - **Paseo 0.20.3 原生集成与实时刷新**:对话页与侧栏经 `superagent.state_events` 接收状态版本推送(150 ms 合并,30 秒兜底);Worker 会话底部通过 `addChatFooterItem` 显示所属 Ticket 状态、返回对话与取消直通;任意工作区 Explorer 通过 `addAgentPanel`(`minWidth: 300`, `tab.setTitle`)监控 Superagent;对话页内可直接用 `<AgentChat>` 浮层实时查看/干预 Worker 会话;快捷键经 `addAction` + `addKeybinding` 注册(可在 Settings → Shortcuts 自定义);Worker 完成经 `agent.turn.after` 钩子即时回流,权限等待经 `server.notifications.send` 发送原生推送通知。

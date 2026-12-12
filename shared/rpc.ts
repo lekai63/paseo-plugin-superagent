@@ -58,6 +58,12 @@ export const superagentStateRpc = defineRpc({
   output: SuperagentSnapshotSchema,
 });
 
+export const superagentResendTriggerRpc = defineRpc({
+  name: "superagent.resend_trigger",
+  input: z.object({ threadId: z.string().min(1), triggerId: z.string().min(1) }).strict(),
+  output: superagentDispatchRpc.output,
+});
+
 export const superagentStateEventsSubscription = defineSubscription({
   name: "superagent.state_events",
   input: z.object({ attempt: z.number().int().nonnegative().optional() }),

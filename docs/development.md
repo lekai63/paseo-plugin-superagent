@@ -16,7 +16,9 @@ paseo plugin reload superagent                                    # 改代码后
 
 目录:`shared/`(领域模型 + RPC 契约 + 设置,两端共用;`shared/locales/` 是中英文界面文字,`shared/i18n.ts` 是翻译函数;execution 提供直通判定与会话状态推导)、`server/`(store/router/workers/engine)、`client/`(对话页 chat-screen、顶部标签 chat-tab-bar 与其本机副本 chat-tabs-store、消息流 chat-messages、输入框 chat-composer、右侧栏 chat-sidebar、设置页 settings-screen(基础/模型/规则/执行/IM 五个标签页共享一份模块级草稿),以及 ui.tsx 里的按钮/徽标/提示条等小型原语;`shared/chat.ts` 把线程的触发与裁决排成对话)。引擎细节见 `server/engine.ts` 头注。
 
-`npm test` 使用 Node.js 24+ 的内置测试运行器与现有 TypeScript 依赖,验证 Worker 续跑、投递失败回退、取消竞态、重启恢复与飞书连接清理;不连接真实 provider 或 IM 服务。
+`npm test` 使用 Node.js 24+ 的内置测试运行器与现有 TypeScript 依赖,验证 Worker 续跑、终态新 attempt、消息重发、标签标题、投递失败回退、取消竞态、重启恢复与飞书连接清理;不连接真实 provider 或 IM 服务。对话 UX 的合成浏览器 runner 位于工作区外临时目录,只验证组件边界,不代表真实 Paseo 宿主持久化。
+
+状态加载失败会阻止插件启动，不会自动清空状态。恢复：停止插件，备份 `$PASEO_HOME/plugin-data/superagent/state.json`，修复 JSON、结构或读取权限，再重载插件。保留原文件用于排查；不要通过删除文件掩盖故障。诊断不打印状态正文。可靠性需求、设计和本轮检查见[实施计划](plan/superagent-reliability.md)。
 
 ## 界面文字与翻译
 

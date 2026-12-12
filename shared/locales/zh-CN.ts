@@ -63,13 +63,13 @@ export const zhCN: Translation<typeof en> = {
       openSettings: "打开设置", recent: "继续最近的对话",
     },
     notFound: { message: "找不到这段对话,它可能已被清理。", closeTab: "关闭此标签", },
-    messages: { truncated: "只显示最近的记录", sending: "发送中", copyMessage: "复制消息", copyReply: "复制答复", openWorkerSession: "打开 Worker 会话:{{title}}", expand: "展开{{label}}", },
+    messages: { truncated: "只显示最近的记录", sending: "发送中", copyMessage: "复制消息", copyReply: "复制答复", openWorkerSession: "打开 Worker 会话:{{title}}", expand: "展开{{label}}", resend: "重发", resending: "重发中…", resendFailed: "重发失败：{{error}}", },
     requests: {
       question: "{{title}} 发来的提问", permission: "{{title}} 的权限请求", allow: "允许一次", deny: "拒绝", answerInWorker: "在 Worker 会话中回答", multiSelect: "可选择多项", writeAnswer: "输入答案",
       otherAnswer: "其他答案", otherChoice: "其他（自由输入）", submitAnswer: "提交答案", questionProgress: "第 {{current}} 题，共 {{count}} 题", previousQuestion: "上一题", nextQuestion: "下一题",
       openWorker: "打开 Worker 会话", inspectWorker: "内嵌查看", chooseInWorker: "打开 Worker 会话查看全部选项。", details: "查看请求详情", submitting: "正在提交…", responseFailed: "未能确认 Worker 已收到你的决定。",
     },
-    tabs: { conversation: "对话", new: "新对话", closeTab: "关闭标签 {{label}}", },
+    tabs: { conversation: "对话", new: "新对话", closeTab: "关闭标签 {{label}}", renameTab: "重命名标签 {{label}}", rename: "重命名标签", title: "标签名称", autoTitle: "留空恢复自动标题。最多 80 个字符。", save: "保存", cancel: "取消", saving: "保存中…", saveFailed: "标签名称保存失败：{{error}}", },
     file: {
       openFolderA11y: "打开目录 {{path}}", previewA11y: "预览 {{path}}", missingSuffix: "(已不存在)", title: "文件预览", items_other: "{{count}} 项", modified: "修改于 {{time}}", back: "返回",
       copyPath: "复制路径", reload: "重新读取", readFailed: "读取失败", cannotPreview: "无法在这里预览", imageTooLarge: "图片超过 {{size}},不在这里显示。可复制路径后用其他应用打开。", notText: "这不是文本文件。可复制路径后用其他应用打开。",
@@ -93,7 +93,7 @@ export const zhCN: Translation<typeof en> = {
     ticket: {
       defaultWorker: "默认 Worker", branch: "分支 {{name}}", runningFor: "已运行 {{elapsed}}", attempt: "第 {{count}} 次尝试", openConversationA11y: "打开对话:{{title}}", badgeDirect: "直通",
       badgeFollowing: "跟随本对话", badgeFollowsOther_other: "另跟随 {{count}} 段对话", badgeSpeculative: "投机执行", openSession: "打开会话", inspectSession: "查看", conversation: "对话", unfollow: "取消跟随",
-      markComplete: "标记完成", stopDirect: "取消直通", unfollowed: "已取消跟随,本对话的后续消息交给 Router", completed: "已标记完成", directStopped: "已取消直通,后续消息交给 Router", retry: "重试", redispatched: "已重新派发",
+      markComplete: "标记完成", stopDirect: "取消直通", unfollowed: "已取消跟随,本对话的后续消息交给 Router", completed: "已标记完成", directStopped: "已取消直通,后续消息交给 Router", retry: "重试", retrying: "重试中…", history: "之前的尝试（{{count}}）", redispatched: "已重新派发",
       cleanup: "清理", cleanupConfirm: "确认清理(归档会话与工作区)", cleanedUp: "已清理遗留会话", cancel: "取消", cancelConfirm: "确认取消", canceled: "已取消 Ticket",
     },
     threadActions: { title: "对话操作", reevaluate: "重新评估", reevaluateRequested: "已请求 Router 重新评估", close: "关闭对话", closeConfirm: "确认关闭(取消进行中的 Worker)", },

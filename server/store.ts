@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { emptyState, SuperagentStateSchema, type SuperagentState } from "../shared/model";
@@ -6,6 +7,7 @@ import { emptyState, SuperagentStateSchema, type SuperagentState } from "../shar
 const MAX_TRIGGERS = 300;
 const MAX_DECISIONS = 200;
 const MAX_CLOSED_THREADS = 40;
+const MAX_IM_RECEIPTS = 2000;
 
 export function resolvePaseoHome(): string {
   const cfg = process.env.PASEO_HOME?.trim();
@@ -25,7 +27,8 @@ export class SuperagentStore {
   readonly ready: Promise<void>;
 
   constructor() {
-    this.ready = this.load().then(() => this.changed());
+    this.load();
+    this.ready = Promise.resolve();
   }
 
   onChange(listener: () => void): () => void {
@@ -39,14 +42,16 @@ export class SuperagentStore {
     }
   }
 
-  async load(): Promise<void> {
+  load(): void {
     if (this.loaded) return;
     try {
-      const raw = await readFile(stateFilePath(), "utf-8");
+      const raw = readFileSync(stateFilePath(), "utf-8");
       this.state = SuperagentStateSchema.parse(JSON.parse(raw));
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        console.error("[superagent] state file invalid, starting empty", error);
+        const code = (error as NodeJS.ErrnoException)?.code;
+        const category = typeof code === "string" && /^[A-Z_]+$/.test(code) ? code : "INVALID_STATE";
+        throw new Error(`Superagent state load failed (${category}); preserve and repair state.json before reloading`);
       }
       this.state = emptyState();
     }
@@ -57,18 +62,36 @@ export class SuperagentStore {
     return this.state;
   }
 
-  update(mutator: (state: SuperagentState) => void): Promise<SuperagentState> {
-    const next = { ...this.state };
-    mutator(next);
-    trim(next);
-    this.state = next;
-    this.changed();
-    const write = this.writeChain.then(() => persist(next));
+  async update(mutator: (state: SuperagentState) => void): Promise<SuperagentState> {
+    return this.enqueueUpdate(mutator, false);
+  }
+
+  async durableUpdate(mutator: (state: SuperagentState) => void): Promise<SuperagentState> {
+    return this.enqueueUpdate(mutator, true);
+  }
+
+  private async enqueueUpdate(mutator: (state: SuperagentState) => void, publishAfterPersist: boolean): Promise<SuperagentState> {
+    await this.ready;
+    const write = this.writeChain.then(async () => {
+      const next = publishAfterPersist ? structuredClone(this.state) : { ...this.state };
+      mutator(next);
+      trim(next);
+      if (publishAfterPersist) {
+        await persist(next);
+        this.state = next;
+        this.changed();
+        return;
+      }
+      this.state = next;
+      this.changed();
+      await persist(next);
+    });
     this.writeChain = write.catch((error) => { console.error("[superagent] state persist failed", error); });
     return write.then(() => this.state);
   }
 
   patchInMemory(mutator: (state: SuperagentState) => void): void {
+    if (!this.loaded) throw new Error("Superagent state is not loaded");
     const next = { ...this.state };
     mutator(next);
     this.state = next;
@@ -76,6 +99,7 @@ export class SuperagentStore {
   }
 
   async flush(): Promise<void> {
+    await this.ready;
     await this.writeChain;
   }
 }
@@ -89,6 +113,7 @@ async function persist(state: SuperagentState): Promise<void> {
 }
 
 function trim(state: SuperagentState): void {
+  state.imReceipts = state.imReceipts.slice(-MAX_IM_RECEIPTS);
   const liveReqs = new Set(state.tickets.flatMap((k) => (k.pendingRequests ?? [])
     .map((r) => JSON.stringify([k.id, k.workerAgentId, r.id]))));
   const keepDelivery = (d: SuperagentState["imDeliveries"][number]) =>

@@ -1,4 +1,4 @@
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginServerContribution } from "@getpaseo/plugin/server";
 import { SuperagentStore } from "./server/store";
 import { SuperagentEngine } from "./server/engine";
 import { listInferenceModels } from "./server/inference";
@@ -17,7 +17,7 @@ import { readPiPermissionModes } from "./server/pi-modes";
 import {
   superagentCancelTicketRpc, superagentCloseThreadRpc, superagentDispatchRpc, superagentForceEvalRpc,
   superagentInferenceModelsRpc, superagentPiModesRpc, superagentReadFileRpc, superagentRespondToPermissionRpc,
-  superagentRetryImDeliveryRpc, superagentRetryTicketRpc, superagentSaveChatTabsRpc, superagentSetLocaleRpc,
+  superagentResendTriggerRpc, superagentRetryImDeliveryRpc, superagentRetryTicketRpc, superagentSaveChatTabsRpc, superagentSetLocaleRpc,
   superagentStateEventsSubscription, superagentStateRpc, superagentStatFilesRpc, superagentUnsubscribeRpc,
   superagentWeixinAccountRpc, superagentWeixinStatusRpc,
 } from "./shared/rpc";
@@ -29,8 +29,19 @@ import { parseAllowlist, superagentSettings, type SuperagentSettingsValues } fro
 const okWrap = (fn: () => Promise<void>) =>
   fn().then(() => ({ ok: true, error: null }), (err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
 
-export default function contribute(server: PluginServerContext) {
+const contribute: PluginServerContribution = (server: PluginServerContext) => {
   const store = new SuperagentStore();
+  let stopping = false;
+  let cleanupPromise: Promise<void> | null = null;
+  const activeHooks = new Set<Promise<unknown>>();
+  const trackHook = <T>(run: () => Promise<T>): Promise<T> => {
+    if (stopping) return Promise.resolve() as Promise<T>;
+    const promise = run();
+    activeHooks.add(promise);
+    const release = () => activeHooks.delete(promise);
+    void promise.then(release, release);
+    return promise;
+  };
   const settings = server.registerSettings(superagentSettings);
   const engine = new SuperagentEngine(store, settings);
   engine.setNotifications(server.notifications);
@@ -40,6 +51,7 @@ export default function contribute(server: PluginServerContext) {
     (input: I, ctx: PluginHandlerContext): O | Promise<O> => { engine.prime(ctx.paseo); return fn(input, ctx); };
 
   server.handle(superagentDispatchRpc, withPrime((i) => engine.dispatch(i)));
+  server.handle(superagentResendTriggerRpc, withPrime(({ threadId, triggerId }) => engine.resendTrigger(threadId, triggerId)));
   server.handle(superagentStateRpc, withPrime((i) => engine.snapshot(i)));
   server.handle(superagentForceEvalRpc, withPrime(async ({ threadId }) => { await engine.forceEval(threadId); return { ok: true, error: null }; }));
   server.handle(superagentCancelTicketRpc, withPrime(({ ticketId }) => okWrap(() => engine.cancelTicket(ticketId))));
@@ -68,7 +80,10 @@ export default function contribute(server: PluginServerContext) {
   });
 
   let dispatchEndpoint: SuperagentMcpEndpoint | null = null;
-  startDispatchMcpServer(engine).then((ep) => { dispatchEndpoint = ep; }, (e) => console.error("[superagent] dispatch mcp server failed to start", e));
+  const startingMcp = startDispatchMcpServer(engine).then((ep) => {
+    if (!stopping) dispatchEndpoint = ep;
+    return ep;
+  }, (e) => { console.error("[superagent] dispatch mcp server failed to start", e); return null; });
 
   let current: SuperagentSettingsValues = superagentSettings.schema.parse({});
   const agentToolTransform = createSessionOpenTransform(() => dispatchEndpoint, () => current.agentToolEnabled, () => resolveMcpProviders(current.agentToolProviders));
@@ -81,7 +96,7 @@ export default function contribute(server: PluginServerContext) {
   const imInboxDir = () => resolveImInboxDir(current.imInboxDir);
   let weixinSource: WeixinSource | null = null;
   let imSyncChain: Promise<void> = Promise.resolve();
-  const queueImSync = (task: () => Promise<void>) => (imSyncChain = imSyncChain.then(task).catch((e) => console.error("[superagent] IM source sync failed", e)));
+  const queueImSync = (task: () => Promise<void>) => (imSyncChain = imSyncChain.then(() => stopping ? undefined : task()).catch((e) => console.error("[superagent] IM source sync failed", e)));
 
   async function wantedWeixin(v: SuperagentSettingsValues): Promise<WeixinSource | null> {
     if (!v.weixinEnabled) return null;
@@ -151,7 +166,7 @@ export default function contribute(server: PluginServerContext) {
 
   let lastSig = imSig(current);
   const onSettings = (state: { status: string; values?: SuperagentSettingsValues }) => {
-    if (state.status !== "ready" || !state.values) return;
+    if (stopping || state.status !== "ready" || !state.values) return;
     current = state.values;
     const sig = imSig(current);
     if (sig !== lastSig) { lastSig = sig; void queueImSync(syncImSources); }
@@ -160,26 +175,42 @@ export default function contribute(server: PluginServerContext) {
   const unsubSettings = settings.subscribe(onSettings);
 
   const hooks = [
-    server.addHook("agent.open.before", async ({ request }, ctx) => { engine.prime(ctx.paseo); return agentToolTransform(request); }),
-    server.addHook("agent.permission.before", async ({ agent, request }, ctx) => {
+    server.addHook("agent.open.before", ({ request }, ctx) => trackHook(async () => { engine.prime(ctx.paseo); return agentToolTransform(request); })),
+    server.addHook("agent.permission.before", ({ agent, request }, ctx) => trackHook(async () => {
       engine.prime(ctx.paseo);
       await store.ready;
       const role = engine.orchestrationRole(agent.id), decision = orchestrationPermission(role, request);
       if (!decision) { if (role === "worker") await engine.syncWorkerPermissions(agent.id); return; }
       await ctx.paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: decision }).catch((e) => console.error("[superagent] permission response failed", e));
-    }),
-    server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, ctx) => { engine.prime(ctx.paseo); await store.ready; await engine.workerPermissionResolved(agent.id, { requestId, resolution }); }),
-    server.addHook("agent.turn.after", async ({ agent, outcome }, ctx) => { engine.prime(ctx.paseo); await engine.onWorkerTurnAfter(agent.id, outcome); }),
-    server.addHook("agent.create.after", async (_p, ctx) => { engine.prime(ctx.paseo); }),
-    server.addHook("workspace.create.after", async (_p, ctx) => { engine.prime(ctx.paseo); }),
+    })),
+    server.addHook("agent.permission.after", ({ agent, requestId, resolution }, ctx) => trackHook(async () => { engine.prime(ctx.paseo); await store.ready; await engine.workerPermissionResolved(agent.id, { requestId, resolution }); })),
+    server.addHook("agent.turn.after", ({ agent, outcome }, ctx) => trackHook(async () => { engine.prime(ctx.paseo); await engine.onWorkerTurnAfter(agent.id, outcome); })),
+    server.addHook("agent.create.after", (_p, ctx) => trackHook(async () => { engine.prime(ctx.paseo); })),
+    server.addHook("workspace.create.after", (_p, ctx) => trackHook(async () => { engine.prime(ctx.paseo); })),
   ];
 
   return () => {
+    if (cleanupPromise) return cleanupPromise;
+    stopping = true;
+    dispatchEndpoint = null;
     for (const remove of hooks) remove();
     unsubSettings();
-    void dispatchEndpoint?.stop();
     weixinLogin.cancel();
-    void im.stopAll();
-    void engine.stop();
+    im.setHandler(() => {});
+    im.setDropHandler(() => {});
+    cleanupPromise = (async () => {
+      const hooksDone = Promise.all([...activeHooks]);
+      const results = await Promise.allSettled([
+        startingMcp.then((endpoint) => endpoint?.stop()),
+        imSyncChain.then(() => im.stopAll()),
+        engine.stop(),
+      ]);
+      await hooksDone;
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    })();
+    return cleanupPromise;
   };
-}
+};
+
+export default contribute;

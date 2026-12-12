@@ -3,7 +3,7 @@ import type { MessageKey, Translate } from "./i18n";
 import { outcomeLabel, triggerKindLabel, triggerSenderLabel, type Tone } from "./labels";
 
 export type ChatEntry =
-  | { kind: "user"; id: string; at: string; text: string; source: string | null; status: Trigger["status"]; note: string | null }
+  | { kind: "user"; id: string; at: string; text: string; source: string | null; status: Trigger["status"]; note: string | null; resendable: boolean; resendOf?: string }
   | { kind: "reply"; id: string; at: string; text: string }
   | { kind: "event"; id: string; at: string; icon: string; tone: Tone; label: string; detail: string | null; text: string | null; markdown: boolean; ticketId: string | null; live: boolean };
 
@@ -13,6 +13,9 @@ export const pendingWorkerRequests = (tickets: readonly Ticket[]): { ticket: Tic
       : (ticket.pendingRequests ?? []).map((request) => ({ ticket, agentId: ticket.workerAgentId!, request })));
 
 const USER_KINDS: readonly Trigger["kind"][] = ["manual", "agent", "feishu", "qq", "dingtalk", "wecom", "weixin"];
+export const canResendTrigger = (trigger: Trigger): boolean =>
+  trigger.kind === "manual" && trigger.sender === "user" && !trigger.origin && !trigger.context && !trigger.workerRequest && !trigger.imCardSubmission
+  && !/^(?:@\S+\s+)*[/／](?:approve|deny|answer)(?=\s|$)/i.test(trigger.text.trim());
 const DECISION_ICONS: Record<Decision["outcome"], string> = {
   dispatch: "Bot", steer: "CornerDownRight", respond: "ShieldCheck", cancel: "CircleSlash", retry: "RotateCcw",
   reply: "MessageSquare", ignore: "EyeOff", stop: "OctagonX", subscribe: "Link", watchdog: "ShieldCheck", unparsed: "CircleAlert", error: "CircleAlert",
@@ -44,7 +47,8 @@ export function buildChatEntries(
   const entries: ChatEntry[] = [];
   for (const tr of triggers) {
     if (USER_KINDS.includes(tr.kind)) {
-      entries.push({ kind: "user", id: tr.id, at: tr.receivedAt, text: tr.text, source: userSource(tr, t), status: tr.status, note: tr.note ?? null });
+      entries.push({ kind: "user", id: tr.id, at: tr.receivedAt, text: tr.text, source: userSource(tr, t), status: tr.status, note: tr.note ?? null,
+        resendable: canResendTrigger(tr), ...(tr.resendOf ? { resendOf: tr.resendOf } : {}) });
     } else if (tr.kind === "report") {
       const ticket = tr.sender.startsWith("worker:") ? byId.get(tr.sender.slice(7)) : undefined;
       const text = ticket?.report?.trim() || tr.text.replace(/^Worker report for "[^\n]*":\n/, "");

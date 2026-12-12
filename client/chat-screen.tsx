@@ -2,14 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { KeyboardAvoidingView, Pressable, Text, View } from "react-native";
 import { useQueryClient } from "@tanstack/react-query";
 import { useActionHandler, useActionScope, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { AgentChat, Icon, Loading, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { AgentChat, Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { SuperagentSnapshot } from "../shared/model";
 import { buildChatEntries } from "../shared/chat";
 import { closeChatTab, entryChatTab, openChatTab } from "../shared/chat-tabs";
 import { directTickets, followsOf } from "../shared/execution";
 import { TYPE } from "../shared/design";
 import { markdownPreview, relativeTime, threadStatus } from "../shared/labels";
-import { superagentDispatchRpc } from "../shared/rpc";
+import { superagentDispatchRpc, superagentResendTriggerRpc } from "../shared/rpc";
 import { ChatComposer, type ComposerHint } from "./chat-composer";
 import { ChatTabBar } from "./chat-tab-bar";
 import { useChatTabs } from "./chat-tabs-store";
@@ -32,7 +32,7 @@ export function ChatScreen(props: ChatScreenProps) {
   const { theme, layout, host, params, navigation, openSettings } = props;
   const t = useT();
   const list = useSuperagentState(host.id, { includeClosed: true, omitRecords: true });
-  const { tabs, update: updateTabs } = useChatTabs(host.id, list.data?.chatTabs, Boolean(list.data), list.isError);
+  const { tabs, update: updateTabs, rename: renameTab } = useChatTabs(host.id, list.data?.chatTabs, Boolean(list.data), list.isError);
   const [selected, setSelected] = useState<string | null | undefined>(() => params.threadId || (tabs ? entryChatTab(tabs) : undefined));
   const threadId = selected ?? null;
   const threadIdRef = useRef(threadId);
@@ -45,6 +45,9 @@ export function ChatScreen(props: ChatScreenProps) {
   const [sheetOpen, setSheetOpen] = useState(Boolean(requestedPanel) && layout.compact);
   const [pending, setPending] = useState<{ text: string; threadId: string | null; triggerId: string | null } | null>(null);
   const [inspectWorker, setInspectWorker] = useState<{ agentId: string; title: string } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
   const docked = !layout.compact && width >= DOCK_MIN_WIDTH;
   const metrics = useChatMetrics(theme, layout);
 
@@ -92,7 +95,7 @@ export function ChatScreen(props: ChatScreenProps) {
     return { label: active.length === 1 ? t("chat.working.workerRunning", { title: active[0].title }) : t("chat.working.workersRunning", { count: active.length }), since: started };
   }, [detailData, snapshot, thread, tickets, t]);
 
-  const dispatch = useRpc(superagentDispatchRpc), queryClient = useQueryClient(), toast = useToast();
+  const dispatch = useRpc(superagentDispatchRpc), resend = useRpc(superagentResendTriggerRpc), queryClient = useQueryClient(), toast = useToast();
   const submit = async (text: string): Promise<boolean> => {
     const target = threadId;
     setPending({ text, threadId: target, triggerId: null });
@@ -110,6 +113,12 @@ export function ChatScreen(props: ChatScreenProps) {
       toast.error(t("chat.sendFailed", { error: error instanceof Error ? error.message : String(error) }));
       return false;
     }
+  };
+  const resendMessage = async (id: string, text: string) => {
+    if (!threadId) return;
+    setPending({ text, threadId, triggerId: id });
+    try { await resend({ threadId, triggerId: id }); void queryClient.invalidateQueries({ queryKey: STATE_QUERY_KEY }); }
+    catch (error) { setPending(null); toast.error(t("chat.messages.resendFailed", { error: error instanceof Error ? error.message : String(error) })); }
   };
 
   const selectThread = (id: string | null) => { setSelected(id); setSheetOpen(false); };
@@ -138,7 +147,8 @@ export function ChatScreen(props: ChatScreenProps) {
     <View ref={rootRef} style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }} onLayout={(e) => { setWidth(e.nativeEvent.layout.width); measureOffset(); }}>
       <KeyboardAvoidingView style={{ flex: 1, minWidth: 0 }} behavior={layout.platform === "web" ? undefined : "padding"} keyboardVerticalOffset={keyboardOffset}>
         {deciding ? <View style={{ height: 44, borderBottomWidth: HAIRLINE, borderBottomColor: theme.colors.border }} /> : (
-          <ChatTabBar tabIds={tabs?.open ?? []} activeId={threadId} snapshot={snapshot} theme={theme} compact={layout.compact} onSelect={selectThread} onClose={closeTab}
+          <ChatTabBar tabIds={tabs?.open ?? []} activeId={threadId} titles={tabs?.titles} snapshot={snapshot} theme={theme} compact={layout.compact} onSelect={selectThread} onClose={closeTab}
+            onRename={(id) => { setRenameTarget(id); setRenameText(tabs?.titles?.[id] ?? ""); }}
             trailing={docked ? (sidebarOpen ? null : <Button theme={theme} variant="ghost" size="xs" icon="PanelRightOpen" accessibilityLabel={t("chat.sidebar.show")} onPress={() => setSidebarOpen(true)} />)
               : <Button theme={theme} variant="ghost" size="xs" icon="PanelRight" accessibilityLabel={t("chat.sidebar.open")} onPress={() => setSheetOpen(true)} />} />
         )}
@@ -154,7 +164,7 @@ export function ChatScreen(props: ChatScreenProps) {
         ) : null}
         {deciding || (threadId && !detailData && !pendingText && !detail.isError) ? <View style={{ flex: 1 }}><Loading /></View> : (
           <ChatMessages key={`messages:${host.id}:${threadId ?? "new"}`} hostId={host.id} threadId={threadId} entries={entries} tickets={tickets}
-            pendingText={pendingText} working={working} truncated={truncated} theme={theme} navigation={navigation} metrics={metrics} onInspectWorker={openWorkerModal}
+            pendingText={pendingText} working={working} truncated={truncated} theme={theme} navigation={navigation} metrics={metrics} onInspectWorker={openWorkerModal} onResend={resendMessage}
             empty={threadId && detailData && !thread ? (
               <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md }}>
                 <Icon name="MessageSquareOff" size={20} color={theme.colors.foregroundMuted} />
@@ -193,6 +203,20 @@ export function ChatScreen(props: ChatScreenProps) {
               <View style={{ flex: 1, minHeight: 0 }}><AgentChat agentId={inspectWorker.agentId} hostId={host.id} /></View>
             </View>
           ) : null}
+        </Modal.Content>
+      </Modal>
+      <Modal title={t("chat.tabs.rename")} open={Boolean(renameTarget)} onOpenChange={(open) => { if (!open && !renameBusy) setRenameTarget(null); }}>
+        <Modal.Content>
+          <TextInput accessibilityLabel={t("chat.tabs.title")} maxLength={80} value={renameText} onChangeText={setRenameText} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: TYPE.caption.size, lineHeight: TYPE.caption.lineHeight }}>{t("chat.tabs.autoTitle")}</Text>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
+            <Button theme={theme} variant="ghost" label={t("chat.tabs.cancel")} disabled={renameBusy} onPress={() => setRenameTarget(null)} />
+            <Button theme={theme} variant="primary" label={renameBusy ? t("chat.tabs.saving") : t("chat.tabs.save")} disabled={renameBusy} onPress={() => {
+              if (!renameTarget || renameBusy) return;
+              setRenameBusy(true);
+              void renameTab(renameTarget, renameText).then(() => setRenameTarget(null)).catch((error) => toast.error(t("chat.tabs.saveFailed", { error: error instanceof Error ? error.message : String(error) }))).finally(() => setRenameBusy(false));
+            }} />
+          </View>
         </Modal.Content>
       </Modal>
     </View>

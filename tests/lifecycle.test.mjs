@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,8 @@ import { imDay, imConversationKey, dailyImThreadKey } from "../shared/im-threads
 import { workspaceTitles } from "../server/workspace.ts";
 import { approvalCode } from "../server/approvals.ts";
 import { superagentRespondToPermissionRpc } from "../shared/rpc.ts";
+import * as rpc from "../shared/rpc.ts";
+import { buildChatEntries } from "../shared/chat.ts";
 
 const createRespondToPermissionHandler = (engine) => async (input) => {
   try { await engine.respondToWorkerPermission(input); return { ok: true, error: null }; }
@@ -214,6 +217,8 @@ function fixture(t, status = "running", subscribed = true) {
   const store = {
     ready: Promise.resolve(), get: () => state,
     update: async (mutate) => { mutate(state); return state; }, flush: async () => {},
+    durableUpdate: async (mutate) => { mutate(state); return state; },
+    patchInMemory: (mutate) => { mutate(state); },
     onChange: () => () => {},
   };
   const values = {
@@ -247,7 +252,7 @@ function fixture(t, status = "running", subscribed = true) {
   engine.primed = true;
   engine.scheduleEval = (id) => { calls.evals.push(id); };
   t.after(() => engine.stop());
-  return { engine, state, calls, controls, finishes, ref, values, paseo, inferenceRequest, ticket: state.tickets[0], daemonWorkspaces };
+  return { engine, store, state, calls, controls, finishes, ref, values, paseo, inferenceRequest, ticket: state.tickets[0], daemonWorkspaces };
 }
 
 function markImThread(thread, origin = { channel: "feishu", accountId: "bot", chatId: "shared-chat" }, day = imDay(new Date())) {
@@ -284,6 +289,149 @@ const questionRequest = {
 };
 
 const toolCode = approvalCode("ticket", toolRequest.id);
+
+const receiptOrigin = { channel: "feishu", accountId: "receipt-bot", chatId: "receipt-chat", senderId: "receipt-user", messageId: "receipt-message" };
+
+test("concurrent IM retries deliver once and return the original receipt before quotes or thread reopening", async t => {
+  const f = fixture(t);
+  markImThread(f.state.threads[0], receiptOrigin);
+  const input = { task: "one delivery", origin: receiptOrigin };
+  const results = await Promise.all(Array.from({ length: 8 }, () => f.engine.dispatch(input)));
+  assert.equal(f.calls.sends.length, 1);
+  assert.equal(f.state.triggers.length, 1);
+  assert.equal(f.state.imReceipts.length, 1);
+  assert.match(f.state.imReceipts[0].key, /^[a-f0-9]{64}$/);
+  assert.equal(f.state.imReceipts[0].key, createHash("sha256").update(JSON.stringify([
+    receiptOrigin.channel, receiptOrigin.accountId, receiptOrigin.chatId, receiptOrigin.messageId,
+  ])).digest("hex"));
+  assert.equal(results[0].directDelivered, true);
+  for (const result of results.slice(1)) assert.deepEqual(result, {
+    threadId: results[0].threadId, triggerId: results[0].triggerId, directDelivered: false, note: "duplicate",
+  });
+  f.state.threads[0].state = "closed";
+  f.engine.resolveQuoted = () => assert.fail("duplicates must not resolve quotes");
+  const duplicate = await f.engine.dispatch({ ...input, replyTo: ["synthetic-quote"] });
+  assert.equal(duplicate.note, "duplicate");
+  assert.equal(f.state.threads[0].state, "closed");
+});
+
+test("IM receipts scope ordinary messages by channel, account, chat and message, but not sender or text", async t => {
+  const f = fixture(t);
+  const first = await f.engine.dispatch({ task: "first", origin: receiptOrigin });
+  const duplicate = await f.engine.dispatch({ task: "changed text", origin: { ...receiptOrigin, senderId: "another-user" } });
+  assert.equal(duplicate.triggerId, first.triggerId);
+  for (const change of [{ channel: "qq" }, { accountId: "another-bot" }, { chatId: "another-chat" }, { messageId: "another-message" }]) {
+    assert.notEqual((await f.engine.dispatch({ task: "distinct", origin: { ...receiptOrigin, ...change } })).triggerId, first.triggerId);
+  }
+  const absentAccount = { ...receiptOrigin, accountId: undefined };
+  const noAccount = await f.engine.dispatch({ task: "no account", origin: absentAccount });
+  assert.equal((await f.engine.dispatch({ task: "empty account", origin: { ...absentAccount, accountId: "" } })).triggerId, noAccount.triggerId);
+  for (const messageId of [undefined, null, "", "   "]) {
+    const input = { task: "no stable id", origin: { ...receiptOrigin, messageId } };
+    const one = await f.engine.dispatch(input), two = await f.engine.dispatch(input);
+    assert.notEqual(one.triggerId, two.triggerId);
+  }
+  assert.equal(f.state.imReceipts.length, 6);
+});
+
+test("filtered and normal IM dispatch share admission and suppress command replays", async t => {
+  const f = fixture(t);
+  const input = { task: "/approve abcdef", origin: receiptOrigin };
+  await Promise.all([f.engine.dispatchFiltered(input, "not addressed"), f.engine.dispatch(input)]);
+  assert.equal(f.state.triggers.length, 1);
+  assert.equal(f.state.triggers[0].status, "filtered");
+  assert.equal(f.state.decisions.length, 0);
+  const normal = { ...input, origin: { ...receiptOrigin, messageId: "normal-command" } };
+  const first = await f.engine.dispatch(normal);
+  const decisions = f.state.decisions.length;
+  assert.equal(decisions, 1);
+  const duplicate = await f.engine.dispatch(normal);
+  await f.engine.dispatchFiltered(normal, "reclassified");
+  assert.equal(duplicate.triggerId, first.triggerId);
+  assert.equal(duplicate.note, "duplicate");
+  assert.equal(f.state.decisions.length, decisions);
+  assert.equal(f.state.triggers.length, 2);
+});
+
+test("IM approval and answer commands do not repeat human responses or acknowledgement replies", async t => {
+  for (const request of [toolRequest, questionRequest]) {
+    const f = fixture(t);
+    markImThread(f.state.threads[0], receiptOrigin);
+    f.state.triggers.push({ id: "original", threadId: "thread", threadKey: "synthetic", kind: "feishu", sender: "user",
+      text: "task", origin: { ...receiptOrigin, messageId: "original-message" }, status: "delivered", receivedAt: oldTime });
+    f.engine.setReplySink({ send: async () => "notice-message" });
+    f.controls.pendingPermissions.set("worker", [request]);
+    await f.engine.syncWorkerPermissions("worker");
+    await until(() => f.state.imDeliveries[0]?.status === "sent");
+    const task = request.kind === "question" ? `/answer ${approvalCode("ticket", request.id)} 2` : `/approve ${toolCode}`;
+    const input = { task, origin: receiptOrigin };
+    const first = await f.engine.dispatch(input), decisions = f.state.decisions.length;
+    const retry = await f.engine.dispatch(input);
+    assert.equal(retry.triggerId, first.triggerId);
+    assert.equal(retry.note, "duplicate");
+    assert.equal(f.calls.permissionResponses.length, 1);
+    assert.equal(f.state.decisions.length, decisions);
+  }
+});
+
+test("IM cards distinguish ordinary messages, operators and submitted content with stable object ordering", async t => {
+  const f = fixture(t);
+  const card = { deliveryId: "synthetic-card", behavior: "answer", fields: { q1: "Blue", q2: "notes" }, selections: { q1: ["1"] } };
+  const first = await f.engine.dispatch({ task: "card", origin: receiptOrigin, imCardSubmission: card });
+  const decisions = f.state.decisions.length;
+  const retry = await f.engine.dispatch({ task: "card retry", origin: receiptOrigin, imCardSubmission: {
+    selections: { q1: ["1"] }, fields: { q2: "notes", q1: "Blue" }, behavior: "answer", deliveryId: "synthetic-card",
+  } });
+  assert.equal(retry.triggerId, first.triggerId);
+  assert.equal(f.state.decisions.length, decisions);
+  const ordinary = await f.engine.dispatch({ task: "ordinary", origin: receiptOrigin });
+  const otherOperator = await f.engine.dispatch({ task: "card", origin: { ...receiptOrigin, senderId: "another-operator" }, imCardSubmission: card });
+  const otherAction = await f.engine.dispatch({ task: "card", origin: receiptOrigin, imCardSubmission: { ...card, behavior: "deny" } });
+  const otherAnswer = await f.engine.dispatch({ task: "card", origin: receiptOrigin, imCardSubmission: { ...card, fields: { q1: "Green", q2: "notes" } } });
+  assert.equal(new Set([first, ordinary, otherOperator, otherAction, otherAnswer].map(result => result.triggerId)).size, 5);
+});
+
+test("failed IM admission rolls back its thread and receipt without losing concurrent unrelated updates", async t => {
+  for (const existing of [false, true]) {
+    const f = fixture(t);
+    if (existing) {
+      markImThread(f.state.threads[0], receiptOrigin);
+      f.state.threads[0].state = "closed";
+    }
+    const before = structuredClone(f.state.threads);
+    f.store.durableUpdate = async () => { throw new Error("synthetic write failure"); };
+    await assert.rejects(f.engine.dispatch({ task: "retry me", origin: receiptOrigin }), /synthetic write failure/);
+    assert.deepEqual(f.state.threads, before);
+    assert.deepEqual(f.state.imReceipts, []);
+    assert.deepEqual(f.state.triggers, []);
+    assert.deepEqual(f.calls.sends, []);
+    assert.deepEqual(f.calls.evals, []);
+    f.store.durableUpdate = async mutate => { mutate(f.state); return f.state; };
+    const retried = await f.engine.dispatch({ task: "retry me", origin: receiptOrigin });
+    assert.notEqual(retried.note, "duplicate");
+    assert.equal(f.state.imReceipts.length, 1);
+  }
+});
+
+test("failed filtered admission restores its bounded history and leaves a concurrent thread change intact", async t => {
+  const f = fixture(t);
+  markImThread(f.state.threads[0], receiptOrigin);
+  for (let i = 0; i < 30; i++) f.state.triggers.push({
+    id: `synthetic-filtered-${i}`, threadId: "thread", threadKey: f.state.threads[0].key, kind: "feishu", sender: "user",
+    text: "filtered history", status: "filtered", receivedAt: oldTime,
+  });
+  const originalIds = f.state.triggers.map(trigger => trigger.id);
+  f.store.durableUpdate = async () => { throw new Error("synthetic filtered write failure"); };
+  const input = { task: "filtered retry", origin: receiptOrigin };
+  await assert.rejects(f.engine.dispatchFiltered(input, "not addressed"), /synthetic filtered write failure/);
+  assert.deepEqual(f.state.triggers.map(trigger => trigger.id).sort(), originalIds.sort());
+  assert.deepEqual(f.state.imReceipts, []);
+  assert.equal(f.state.threads[0].summary, null);
+  f.store.durableUpdate = async mutate => { mutate(f.state); return f.state; };
+  await f.engine.dispatchFiltered(input, "not addressed");
+  assert.equal(f.state.triggers.length, 30);
+  assert.equal((await f.engine.dispatch(input)).note, "duplicate");
+});
 
 test("IM Worker permissions and questions each produce one durable notification", async t => {
   const f = fixture(t);
@@ -1045,14 +1193,14 @@ test("chat tabs start from UI conversations, then restore exactly what the scree
     id: "first", threadId: "thread", threadKey: "manual:test", kind: "manual", sender: "user",
     text: "hi", status: "evaluated", context: false, receivedAt: oldTime,
   });
-  assert.deepEqual(f.engine.snapshot().chatTabs, { open: [], last: null }, "conversations idle for over a day are not reopened");
+  assert.deepEqual(f.engine.snapshot().chatTabs, { open: [], last: null, titles: {} }, "conversations idle for over a day are not reopened");
   f.state.threads[0].updatedAt = new Date().toISOString();
-  assert.deepEqual(f.engine.snapshot().chatTabs, { open: ["thread"], last: "thread" });
-  await f.engine.saveChatTabs({ open: ["thread", "gone"], last: "gone" });
-  assert.deepEqual(f.state.kv.chatTabs, { open: ["thread"], last: null }, "unknown threads are not persisted");
-  await f.engine.saveChatTabs({ open: [], last: null });
-  assert.deepEqual(f.engine.snapshot().chatTabs, { open: [], last: null }, "closing every tab is not undone by the defaults");
-  assert.deepEqual(SuperagentStateSchema.parse(JSON.parse(JSON.stringify(f.state))).kv.chatTabs, { open: [], last: null });
+  assert.deepEqual(f.engine.snapshot().chatTabs, { open: ["thread"], last: "thread", titles: {} });
+  await f.engine.saveChatTabs({ open: ["thread", "gone"], last: "gone", titles: {} });
+  assert.deepEqual(f.state.kv.chatTabs, { open: ["thread"], last: null, titles: {} }, "unknown threads are not persisted");
+  await f.engine.saveChatTabs({ open: [], last: null, titles: {} });
+  assert.deepEqual(f.engine.snapshot().chatTabs, { open: [], last: null, titles: {} }, "closing every tab is not undone by the defaults");
+  assert.deepEqual(SuperagentStateSchema.parse(JSON.parse(JSON.stringify(f.state))).kv.chatTabs, { open: [], last: null, titles: {} });
 });
 
 test("the snapshot identifies the evaluating thread and clears it when evaluation settles", async (t) => {
@@ -1261,14 +1409,150 @@ test("canceling a failed ticket keeps its status and retires the leftover worker
   assert.deepEqual(f.calls.workspaceArchives, ["workspace"]);
 });
 
-test("retry retires the previous worker and workspace before relaunching", async (t) => {
+test("terminal retry preserves the previous workspace and snapshot before relaunching", async (t) => {
   const f = fixture(t, "failed");
+  Object.assign(f.ticket, { branchName: "old-branch", provider: "codex/old", report: "old report", lastError: "old error", attempts: 4 });
   await f.engine.retryTicket("ticket");
   await until(() => f.ticket.status === "running");
   assert.equal(f.ticket.workerAgentId, "new-worker");
   assert.equal(f.calls.creates, 1, "the relaunched worker gets a fresh workspace");
   assert.deepEqual(f.calls.archives, ["worker"], "the previous worker is archived, not orphaned");
-  assert.deepEqual(f.calls.workspaceArchives, ["workspace"]);
+  assert.deepEqual(f.calls.workspaceArchives, []);
+  assert.deepEqual(f.ticket.attemptHistory, [{ attempt: 1, workerAgentId: "worker", workspaceId: "workspace", ownsWorkspace: true,
+    branchName: "old-branch", status: "failed", startedAt: oldTime, finishedAt: oldTime, lastError: "old error", report: "old report", provider: "codex/old" }]);
+  assert.equal(f.ticket.attempts, 1, "automatic continuation budget resets for the new Worker, not the history count");
+  assert.equal(f.ticket.report, null);
+  assert.equal(f.ticket.lastError, null);
+  assert.equal(f.ticket.attemptHistory[0].report, "old report");
+  f.ticket.status = "completed";
+  f.controls.createAgent = async () => ({ id: "third-worker" });
+  await f.engine.retryTicket("ticket");
+  assert.equal(f.ticket.attemptHistory.length, 2);
+  assert.equal(f.ticket.attemptHistory[1].workerAgentId, "new-worker");
+  assert.equal(f.ticket.attemptHistory[1].attempt, 2);
+  assert.equal(f.calls.creates, 2, "each retry gets a fresh workspace request");
+});
+
+test("terminal retry rejects active tickets and archive failure without starting a new Worker", async t => {
+  for (const status of ["pending", "launching", "running", "waiting"]) {
+    const f = fixture(t, status);
+    await assert.rejects(f.engine.retryTicket("ticket"), /only failed\/canceled\/completed/);
+    assert.equal(f.calls.workerCreates.length, 0);
+  }
+  const f = fixture(t, "canceled");
+  const before = structuredClone(f.ticket);
+  f.ref("worker").archive = async () => { throw new Error("synthetic archive failure"); };
+  await assert.rejects(f.engine.retryTicket("ticket"), /synthetic archive failure/);
+  assert.deepEqual(f.ticket, before);
+  assert.equal(f.calls.workerCreates.length, 0);
+  f.ref("worker").archive = async () => {};
+  await f.engine.retryTicket("ticket");
+  assert.equal(f.ticket.status, "running");
+});
+
+test("terminal retry excludes duplicate retries and watchdog launches until old Worker retirement finishes", async t => {
+  const f = fixture(t, "failed"), archive = deferred();
+  f.ref("worker").archive = () => { f.calls.archives.push("worker"); return archive.promise; };
+  const retry = f.engine.retryTicket("ticket");
+  await until(() => f.calls.archives.length === 1);
+  await assert.rejects(f.engine.retryTicket("ticket"), /retiring|retry/);
+  await f.engine.reconcile();
+  assert.equal(f.calls.workerCreates.length, 0);
+  assert.equal(f.ticket.status, "failed");
+  archive.resolve();
+  await retry;
+  assert.equal(f.calls.workerCreates.length, 1);
+  assert.equal(f.ticket.attemptHistory.length, 1);
+});
+
+test("a late old Worker hook or report cannot settle the replacement Worker", async t => {
+  const f = fixture(t), report = deferred(), entered = deferred();
+  f.controls.timeline = () => { entered.resolve(); return report.promise; };
+  const settling = f.engine.onWorkerTurnAfter("worker", { kind: "completed" });
+  await entered.promise;
+  f.ticket.status = "failed";
+  await f.engine.retryTicket("ticket");
+  report.resolve({ entries: [{ seqStart: 1, item: { type: "assistant_message", text: "stale report" } }] });
+  await settling;
+  await f.engine.onWorkerTurnAfter("worker", { kind: "completed" });
+  assert.equal(f.ticket.status, "running");
+  assert.equal(f.ticket.report, null);
+  assert.equal(f.state.triggers.length, 0);
+});
+
+test("an old Worker callback paused in permission refresh cannot settle a new attempt", async t => {
+  const f = fixture(t), refresh = deferred(), entered = deferred();
+  f.ref("worker").refresh = () => { entered.resolve(); return refresh.promise; };
+  const callback = f.engine.onWorkerTurnAfter("worker", { kind: "completed" });
+  await entered.promise;
+  f.ticket.status = "failed";
+  await f.engine.retryTicket("ticket");
+  refresh.resolve({ agent: { status: "idle", archivedAt: null, pendingPermissions: [] } });
+  await callback;
+  assert.equal(f.ticket.workerAgentId, "new-worker");
+  assert.equal(f.ticket.status, "running");
+  assert.deepEqual(f.state.triggers, []);
+  assert.deepEqual(f.calls.watches, ["new-worker"]);
+});
+
+test("retry clears old Worker identity before launch and preserves history on launch failure", async t => {
+  const f = fixture(t, "completed"), entered = deferred(), create = deferred();
+  f.controls.createAgent = () => { entered.resolve(); return create.promise; };
+  const retry = f.engine.retryTicket("ticket");
+  await entered.promise;
+  assert.equal(f.ticket.workerAgentId, null);
+  assert.equal(f.ticket.workspaceId, null);
+  assert.equal(f.ticket.status, "launching");
+  assert.equal(f.ticket.attemptHistory.length, 1);
+  f.values.maxTicketAttempts = 0;
+  create.reject(new Error("synthetic launch failure"));
+  await retry;
+  assert.equal(f.ticket.status, "failed");
+  assert.equal(f.ticket.attemptHistory.length, 1);
+  assert.equal(f.ticket.attempts, 1);
+});
+
+test("resend creates a manual trigger from server text and current subscriptions without an IM receipt", async t => {
+  const f = fixture(t);
+  const original = await f.engine.dispatch({ threadId: "thread", task: "original text" });
+  f.calls.sends.length = 0;
+  f.ticket.subscribed = false;
+  const result = await f.engine.resendTrigger("thread", original.triggerId);
+  assert.notEqual(result.triggerId, original.triggerId);
+  assert.equal(result.threadId, "thread");
+  assert.equal(result.directDelivered, false);
+  assert.deepEqual(f.calls.sends, []);
+  assert.equal(f.state.triggers.at(-1).resendOf, original.triggerId);
+  assert.equal(f.state.triggers.at(-1).text, "original text");
+  f.ticket.subscribed = true;
+  f.values.triggerMaxChars = 3;
+  const again = await f.engine.resendTrigger("thread", original.triggerId);
+  assert.equal(again.directDelivered, true);
+  assert.equal(f.calls.sends[0].text, "original text");
+  assert.deepEqual(f.state.imReceipts, []);
+  assert.equal(rpc.superagentResendTriggerRpc.name, "superagent.resend_trigger");
+  assert.equal(rpc.superagentResendTriggerRpc.input.safeParse({ threadId: "thread", triggerId: original.triggerId, task: "replacement" }).success, false);
+  assert.equal(rpc.superagentResendTriggerRpc.output.safeParse(again).success, true);
+  const entries = buildChatEntries(f.state.triggers, [], [], key => key);
+  assert.equal(entries.find(entry => entry.id === original.triggerId).resendable, true);
+  assert.equal(entries.find(entry => entry.id === result.triggerId).resendOf, original.triggerId);
+});
+
+test("resend rejects cross-thread, non-user, context, IM and permission commands", async t => {
+  const f = fixture(t);
+  const base = { id: "original", threadId: "thread", threadKey: "manual:test", kind: "manual", sender: "user", text: "task", status: "delivered", receivedAt: oldTime };
+  const invalid = [{ threadId: "elsewhere" }, { kind: "agent" }, { sender: "worker" }, { context: true }, { origin: receiptOrigin },
+    { text: "/approve abcdef" }, { text: "@bot ／deny abcdef no" }, { text: "/answer abcdef Blue" }, { imCardSubmission: { deliveryId: "x", behavior: "allow" } },
+    { workerRequest: { ticketId: "ticket", agentId: "worker", requestId: "x" } }];
+  for (const change of invalid) {
+    f.state.triggers = [{ ...base, ...change }];
+    await assert.rejects(f.engine.resendTrigger("thread", "original"), /resend|trigger/i);
+    assert.equal(f.state.triggers.length, 1);
+    const entry = buildChatEntries(f.state.triggers, [], [], key => key)[0];
+    if (change.threadId !== "elsewhere") assert.equal(entry?.resendable ?? false, false);
+  }
+  await assert.rejects(f.engine.resendTrigger("thread", "missing"), /trigger/i);
+  assert.deepEqual(f.calls.permissionResponses, []);
 });
 
 test("Router stop retires every worker on the thread, including unsubscribed, launching, and finished tickets", async (t) => {
@@ -2584,10 +2868,15 @@ test("speculative dispatch is honored only when enabled, never subscribes, and i
   const spec = (title) => ({ action: "dispatch", title, mandate: `静默尝试:${title}`, speculative: true });
   f.controls.verdict = { actions: [spec("复现登录问题")] };
   await evaluateRouter(f, "群里有人说登录挂了");
-  const plain = f.state.tickets.at(-1);
-  assert.equal(plain.speculative, false, "the flag is ignored while the setting is off");
-  assert.equal(plain.subscribed, true);
-  assert.doesNotMatch(f.calls.prompts.at(-1), /Speculative execution/);
+  assert.equal(f.state.tickets.length, 1, "disabled speculative dispatch must not become an ordinary task");
+  assert.equal(f.calls.workerCreates.length, 0);
+  assert.equal(f.calls.creates, 0);
+  assert.ok(f.state.decisions.some((d) => d.outcome === "ignore" && /speculative execution is disabled/.test(d.rationale ?? "")));
+
+  f.controls.verdict = { actions: [spec("拒绝"), { action: "dispatch", title: "普通任务", mandate: "explicit task" }, { action: "reply", reply: "accepted ordinary task" }] };
+  await evaluateRouter(f, "explicit task");
+  assert.deepEqual(f.state.tickets.slice(1).map((k) => [k.title, k.speculative, k.subscribed]), [["普通任务", false, true]]);
+  assert.ok(f.state.decisions.some((d) => d.reply === "accepted ordinary task"));
 
   f.values.speculativeEnabled = true;
   f.controls.verdict = { actions: [spec("一"), spec("二"), spec("三")] };

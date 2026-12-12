@@ -16,7 +16,9 @@ If the daemon does not have plugins enabled yet, first turn on `pluginsEnabled` 
 
 Layout: `shared/` (domain model + RPC contract + settings, shared by both sides; `shared/locales/` holds the Chinese and English interface text and `shared/i18n.ts` is the translation function; execution provides the direct-delivery decision and session state derivation), `server/` (store/router/workers/engine), `client/` (the chat page chat-screen, the top tabs chat-tab-bar and its local copy chat-tabs-store, the message stream chat-messages, the input box chat-composer, the right sidebar chat-sidebar, the settings page settings-screen (five tabs — Basics/Models/Rules/Execution/IM — sharing one module-level draft), and small primitives such as buttons/badges/notices in ui.tsx; `shared/chat.ts` arranges a thread's triggers and decisions into a conversation). For engine details see the header comment of `server/engine.ts`.
 
-`npm test` uses the built-in test runner of Node.js 24+ and the existing TypeScript dependencies to verify Worker continuation, delivery-failure fallback, cancel races, restart recovery and Feishu connection cleanup; it does not connect to real providers or IM services.
+`npm test` uses the built-in test runner of Node.js 24+ and the existing TypeScript dependencies to verify fresh terminal Worker attempts, message resend, tab titles, Worker continuation, delivery-failure fallback, cancel races, restart recovery and Feishu connection cleanup; it does not connect to real providers or IM services. The synthetic browser runner for the chat UX validates component boundaries only and does not prove real Paseo-host persistence.
+
+A state load failure stops plugin startup; it never resets state automatically. Stop the plugin, back up `$PASEO_HOME/plugin-data/superagent/state.json`, repair its JSON, structure or read permissions, then reload the plugin. Keep the original file for diagnosis; do not delete it to hide the fault. Diagnostics do not print state contents. See the [reliability implementation plan](plan/superagent-reliability.md) (Chinese).
 
 ## Interface text and translation
 

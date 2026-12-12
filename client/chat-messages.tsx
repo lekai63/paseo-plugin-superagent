@@ -41,10 +41,10 @@ function gapBefore(prev: ChatEntry | undefined, entry: ChatEntry): number {
 const NO_LINKS: readonly FileLink[] = [];
 const ACTIVE_STATUSES: readonly Ticket["status"][] = ["launching", "running"];
 
-export function ChatMessages({ hostId, threadId, entries, tickets, pendingText, working, truncated, theme, navigation, metrics, empty, onInspectWorker }: {
+export function ChatMessages({ hostId, threadId, entries, tickets, pendingText, working, truncated, theme, navigation, metrics, empty, onInspectWorker, onResend }: {
   hostId: string; threadId: string | null; entries: ChatEntry[]; tickets: Ticket[]; pendingText: string | null;
   working: WorkingState | null; truncated: boolean; theme: Theme; navigation: Navigation; metrics: ChatMetrics;
-  empty?: ReactNode; onInspectWorker?(agentId: string, title: string): void;
+  empty?: ReactNode; onInspectWorker?(agentId: string, title: string): void; onResend?(triggerId: string, text: string): Promise<void>;
 }) {
   const t = useT();
   const scrollRef = useRef<NativeScrollView>(null);
@@ -90,15 +90,15 @@ export function ChatMessages({ hostId, threadId, entries, tickets, pendingText, 
             </View>
           ) : null}
           {entries.map((entry, i) => (
-            <View key={entry.id} style={{ marginTop: gapBefore(entries[i - 1], entry) }}>
-              {entry.kind === "user" ? <UserBubble entry={entry} theme={theme} metrics={metrics} />
+             <View key={entry.id} style={{ marginTop: gapBefore(entries[i - 1], entry) }}>
+               {entry.kind === "user" ? <UserBubble entry={entry} theme={theme} metrics={metrics} onResend={onResend ? () => onResend(entry.id, entry.text) : undefined} />
                 : entry.kind === "reply" ? <ReplyMessage text={entry.text} at={entry.at} theme={theme} metrics={metrics} files={files(entry.id)} />
                 : <EventRow entry={entry} ticket={entry.ticketId ? ticketById.get(entry.ticketId) : undefined} theme={theme} navigation={navigation} metrics={metrics} files={files(entry.id)} onInspectWorker={onInspectWorker} />}
             </View>
           ))}
-          {pendingText ? (
+           {pendingText ? (
             <View style={{ marginTop: entries.length ? (last?.kind === "user" ? space.sm : space.xl) : 0 }}>
-              <UserBubble entry={{ kind: "user", id: "pending", at: "", text: pendingText, source: null, status: "pending", note: null }} theme={theme} metrics={metrics} sending />
+             <UserBubble entry={{ kind: "user", id: "pending", at: "", text: pendingText, source: null, status: "pending", note: null, resendable: false }} theme={theme} metrics={metrics} sending />
             </View>
           ) : null}
           {working ? (
@@ -128,9 +128,9 @@ export function ChatMessages({ hostId, threadId, entries, tickets, pendingText, 
   );
 }
 
-function UserBubble({ entry, theme, metrics, sending = false }: { entry: UserEntry; theme: Theme; metrics: ChatMetrics; sending?: boolean }) {
+function UserBubble({ entry, theme, metrics, sending = false, onResend }: { entry: UserEntry; theme: Theme; metrics: ChatMetrics; sending?: boolean; onResend?(): Promise<void> }) {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(false), [busy, setBusy] = useState(false);
   const long = entry.text.length > 900 || entry.text.split("\n").length > 14;
   const status = sending ? { label: t("chat.messages.sending"), tone: "muted" as Tone } : userStatusLabel(entry, t);
   const caption = { fontSize: TYPE.caption.size, lineHeight: TYPE.caption.lineHeight };
@@ -142,6 +142,7 @@ function UserBubble({ entry, theme, metrics, sending = false }: { entry: UserEnt
       </View>
       <View style={{ flexDirection: "row-reverse", flexWrap: "wrap", alignItems: "center", minHeight: 24, marginTop: space.xs, columnGap: space.sm }}>
         {sending ? null : <CopyButton theme={theme} text={entry.text} label={t("chat.messages.copyMessage")} touch={metrics.touch} />}
+         {!sending && entry.resendable && onResend ? <TextButton theme={theme} label={busy ? t("chat.messages.resending") : t("chat.messages.resend")} onPress={() => { if (busy) return; setBusy(true); void onResend().finally(() => setBusy(false)); }} /> : null}
         {entry.at ? <Text accessibilityLabel={fullStamp(entry.at)} style={{ ...caption, color: theme.colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{stampTime(entry.at, t)}</Text> : null}
         {status ? <Text numberOfLines={1} style={{ ...caption, flexShrink: 1, color: toneColor(status.tone, theme) }}>{status.label}</Text> : null}
         {entry.source ? (

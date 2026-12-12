@@ -14,8 +14,9 @@ export const threadBusy = (thread: Thread, snapshot: SuperagentSnapshot): boolea
   snapshot.engine.currentEvalThreadId === thread.id || thread.pendingTriggers > 0
   || snapshot.tickets.some((k) => k.threadId === thread.id && (k.status === "launching" || k.status === "running"));
 
-export function ChatTabBar({ tabIds, activeId, snapshot, theme, compact, onSelect, onClose, trailing }: {
+export function ChatTabBar({ tabIds, activeId, titles, snapshot, theme, compact, onSelect, onClose, onRename, trailing }: {
   tabIds: string[]; activeId: string | null; snapshot: SuperagentSnapshot | undefined;
+  titles?: Record<string, string>; onRename?(id: string): void;
   theme: Theme; compact: boolean; onSelect(id: string | null): void; onClose(id: string | null): void; trailing?: ReactNode;
 }) {
   const t = useT();
@@ -52,9 +53,9 @@ export function ChatTabBar({ tabIds, activeId, snapshot, theme, compact, onSelec
             : status && ["success", "danger", "warning"].includes(status.tone)
               ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: status.tone === "success" ? agentStatusColors(theme).success : toneColor(status.tone, theme) }} />
               : <Icon name="MessageSquare" size={12} color={theme.colors.foregroundMuted} />;
-          return <Tab key={id} id={id} onLayout={measure(id)} label={th?.title ?? t("chat.tabs.conversation")} active={id === activeId}
+          return <Tab key={id} id={id} onLayout={measure(id)} label={titles?.[id] ?? th?.title ?? t("chat.tabs.conversation")} active={id === activeId}
             closable={closable} compact={compact} muted={th?.state === "closed"} status={status} indicator={indicator} theme={theme}
-            onSelect={() => onSelect(id)} onClose={() => onClose(id)} />;
+            onSelect={() => onSelect(id)} onClose={() => onClose(id)} onRename={onRename ? () => onRename(id) : undefined} />;
         })}
         {draft ? <Tab id={DRAFT} onLayout={measure(DRAFT)} label={t("chat.tabs.new")} active closable={closable} compact={compact} muted={false}
           status={null} indicator={<Icon name="SquarePen" size={STATUS_BOX} color={theme.colors.foreground} />} theme={theme}
@@ -73,9 +74,9 @@ export function ChatTabBar({ tabIds, activeId, snapshot, theme, compact, onSelec
   );
 }
 
-function Tab({ id, label, active, closable, compact, muted, status, indicator, theme, onSelect, onClose, onLayout }: {
+function Tab({ id, label, active, closable, compact, muted, status, indicator, theme, onSelect, onClose, onRename, onLayout }: {
   id: string; label: string; active: boolean; closable: boolean; compact: boolean; muted: boolean; status: StatusLabel | null;
-  indicator: ReactNode; theme: Theme; onSelect(): void; onClose(): void; onLayout(e: { nativeEvent: { layout: { x: number; width: number } } }): void;
+  indicator: ReactNode; theme: Theme; onSelect(): void; onClose(): void; onRename?(): void; onLayout(e: { nativeEvent: { layout: { x: number; width: number } } }): void;
 }) {
   const t = useT();
   const [hovered, setHovered] = useState(false);
@@ -91,6 +92,12 @@ function Tab({ id, label, active, closable, compact, muted, status, indicator, t
         <View style={{ width: STATUS_BOX, height: STATUS_BOX, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{indicator}</View>
         <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, color, opacity: muted ? 0.7 : 1, fontSize: TYPE.label.size, lineHeight: TYPE.label.lineHeight, fontWeight: active ? "500" : "400" }}>{label}</Text>
       </Pressable>
+      {onRename ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={t("chat.tabs.renameTab", { label })} hitSlop={4} onPress={onRename}
+          style={({ pressed }) => ({ width: 28, height: 28, flexShrink: 0, alignItems: "center", justifyContent: "center", borderRadius: radius.chip, backgroundColor: pressed ? tokens.card.controlHover : "transparent" })}>
+          <Icon name="SquarePen" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
       {closable ? (
         <Pressable accessibilityRole="button" accessibilityLabel={t("chat.tabs.closeTab", { label })} hitSlop={4} onPress={onClose}
           disabled={!showClose} accessibilityElementsHidden={!showClose}

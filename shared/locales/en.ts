@@ -86,7 +86,7 @@ export const en = {
     notFound: { message: "This conversation couldn't be found; it may have been cleaned up.", closeTab: "Close this tab", },
     messages: {
       truncated: "Showing only the most recent records", sending: "Sending", copyMessage: "Copy message", copyReply: "Copy reply", openWorkerSession: "Open Worker session: {{title}}",
-      expand: "Expand {{label}}",
+      expand: "Expand {{label}}", resend: "Resend", resending: "Resending…", resendFailed: "Resend failed: {{error}}",
     },
     requests: {
       question: "Question from {{title}}", permission: "Permission request from {{title}}", allow: "Allow once", deny: "Deny", answerInWorker: "Answer in Worker session",
@@ -95,7 +95,7 @@ export const en = {
       inspectWorker: "Preview Worker", chooseInWorker: "Open the Worker session to see all choices.", details: "Show request details", submitting: "Submitting…",
       responseFailed: "Couldn't confirm your decision with the Worker.",
     },
-    tabs: { conversation: "Conversation", new: "New conversation", closeTab: "Close tab {{label}}", },
+    tabs: { conversation: "Conversation", new: "New conversation", closeTab: "Close tab {{label}}", renameTab: "Rename tab {{label}}", rename: "Rename tab", title: "Tab name", autoTitle: "Leave empty to use the automatic title. Maximum 80 characters.", save: "Save", cancel: "Cancel", saving: "Saving…", saveFailed: "Couldn't save tab name: {{error}}", },
     file: {
       openFolderA11y: "Open folder {{path}}", previewA11y: "Preview {{path}}", missingSuffix: " (no longer exists)", title: "File preview", items_one: "{{count}} item",
       items_other: "{{count}} items", modified: "Modified {{time}}", back: "Back", copyPath: "Copy path", reload: "Reload", readFailed: "Couldn't read",
@@ -125,7 +125,7 @@ export const en = {
       badgeFollowsOther_one: "Also follows {{count}} other conversation", badgeFollowsOther_other: "Also follows {{count}} other conversations", badgeSpeculative: "Speculative",
       openSession: "Open session", inspectSession: "Preview", conversation: "Conversation", unfollow: "Unfollow", markComplete: "Mark complete", stopDirect: "Stop direct delivery",
       unfollowed: "Unfollowed; later messages in this conversation go to Router", completed: "Marked complete", directStopped: "Direct delivery stopped; later messages go to Router",
-      retry: "Retry", redispatched: "Re-dispatched", cleanup: "Clean up", cleanupConfirm: "Click again to archive session and workspace", cleanedUp: "Leftover session cleaned up",
+      retry: "Retry", retrying: "Retrying…", history: "Previous attempts ({{count}})", redispatched: "Re-dispatched", cleanup: "Clean up", cleanupConfirm: "Click again to archive session and workspace", cleanedUp: "Leftover session cleaned up",
       cancel: "Cancel", cancelConfirm: "Click again to cancel", canceled: "Ticket canceled",
     },
     threadActions: {

@@ -101,6 +101,7 @@ export interface WorkerLaunchEnv {
   instructionFiles: string[];
   sharedWorkspace: PaseoWorkspaceHandle | null;
   background: boolean;
+  attempt?: number;
 }
 
 type WorkspaceHandle = Awaited<ReturnType<PaseoApi["workspaces"]["create"]>>;
@@ -113,7 +114,8 @@ async function resolveActualBranch(workspace: WorkspaceHandle, requested: string
 export async function launchWorker(paseo: PaseoApi, provider: string, ticket: Ticket, env: WorkerLaunchEnv): Promise<WorkerLaunch> {
   if (!provider) throw new Error("worker provider is not configured");
   if (!env.workingDir) throw new Error("working directory is not configured");
-  const branchName = env.isolation === "worktree" ? `superagent/${slugify(ticket.title, 24)}-${ticket.id.slice(-6)}` : null;
+  const suffix = env.attempt && env.attempt > 1 ? `-a${env.attempt}` : "";
+  const branchName = env.isolation === "worktree" ? `superagent/${slugify(ticket.title, 24)}-${ticket.id.slice(-6)}${suffix}` : null;
   let workspace: WorkspaceHandle;
   let ownsWorkspace: boolean;
   try {

@@ -35,6 +35,7 @@ export const TriggerSchema = z.object({
   origin: TriggerOriginSchema.nullish(), receivedAt: z.string(), status: z.enum(TRIGGER_STATUSES),
   note: z.string().nullish(), threadId: z.string().nullish(), workerRequest: WorkerRequestRefSchema.nullish(),
   imCardSubmission: ImCardSubmissionSchema.optional(),
+  resendOf: z.string().min(1).optional(),
   quote: z.object({ triggerId: z.string().nullish(), sender: z.string().nullish(), text: z.string().nullish(), messageId: z.string().nullish() }).nullish(),
 });
 export type Trigger = z.infer<typeof TriggerSchema>;
@@ -86,6 +87,13 @@ export function canRespondToWorkerPermission(request: WorkerRequest, behavior: "
   return rejects === 1 || (rejects === 0 && !kinds.includes("reject_always"));
 }
 
+export const TicketAttemptSchema = z.object({
+  attempt: z.number().int().positive(), workerAgentId: z.string().nullable(), workspaceId: z.string().nullable(), ownsWorkspace: z.boolean().nullable(),
+  branchName: z.string().nullable(), status: z.enum(TICKET_STATUSES), startedAt: z.string().nullable(), finishedAt: z.string(),
+  lastError: z.string().nullable(), report: z.string().nullable(), provider: z.string().nullable(),
+});
+export type TicketAttempt = z.infer<typeof TicketAttemptSchema>;
+
 export const TicketSchema = z.object({
   id: z.string().min(1), threadId: z.string().min(1), title: z.string().min(1), mandate: z.string(),
   status: z.enum(TICKET_STATUSES), workerAgentId: z.string().nullish(),
@@ -94,6 +102,7 @@ export const TicketSchema = z.object({
   branchName: z.string().nullish(), profile: z.string().nullish(), provider: z.string().nullish(), startedAt: z.string().nullish(),
   attempts: z.number().int().nonnegative().default(0), subscribed: z.boolean().default(true), follows: z.array(z.string()).default([]),
   speculative: z.boolean().default(false), report: z.string().nullish(), lastError: z.string().nullish(),
+  attemptHistory: z.array(TicketAttemptSchema).optional().default([]),
   createdAt: z.string(), updatedAt: z.string(),
 });
 export type Ticket = z.infer<typeof TicketSchema>;
@@ -175,10 +184,11 @@ export const SuperagentStateSchema = z.object({
   }),
   threads: z.array(ThreadSchema), triggers: z.array(TriggerSchema), tickets: z.array(TicketSchema),
   decisions: z.array(DecisionSchema), pendingActions: z.array(PendingActionSchema).default([]), imDeliveries: z.array(ImDeliverySchema).default([]),
+  imReceipts: z.array(z.object({ key: z.string(), threadId: z.string(), triggerId: z.string() })).default([]),
 });
 export type SuperagentState = z.infer<typeof SuperagentStateSchema>;
 
-export const emptyState = (): SuperagentState => ({ version: 1, kv: { workerProvider: null }, threads: [], triggers: [], tickets: [], decisions: [], pendingActions: [], imDeliveries: [] });
+export const emptyState = (): SuperagentState => ({ version: 1, kv: { workerProvider: null }, threads: [], triggers: [], tickets: [], decisions: [], pendingActions: [], imDeliveries: [], imReceipts: [] });
 
 export const SuperagentSnapshotSchema = z.object({
   revision: z.string().nullish(), configured: z.boolean(), inferenceConfigured: z.boolean().default(false),

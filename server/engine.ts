@@ -1,6 +1,7 @@
 import type { PaseoApi, PaseoWorkspaceHandle } from "@getpaseo/client";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { resolve } from "node:path";
 import { dailyImThreadKey, imConversationKey, imDay } from "../shared/im-threads";
 import { runInference, type InferenceConfig, type Recall } from "./inference";
 import { Deadline, DeadlineError, bounded } from "./deadline";
@@ -11,6 +12,7 @@ import type { SuperagentStore } from "./store";
 import { followsOf, subscribesTo } from "../shared/execution";
 import { isPiProviderSelection } from "../shared/pi-modes";
 import { defaultChatTabs, pruneChatTabs, type ChatTabs } from "../shared/chat-tabs";
+import { canResendTrigger } from "../shared/chat";
 import { buildWorkerQuestionAnswers, parseWorkerQuestions, type WorkerQuestionAnswer } from "../shared/worker-questions";
 import { imQuestionNotice, parseImAnswerCommand, parseImQuestionAnswers, type ImRequestCard } from "./im-requests";
 import {
@@ -88,6 +90,17 @@ export interface DispatchInput {
   threadKey?: string; replyTo?: string[]; imCardSubmission?: ImCardSubmission;
 }
 
+function imReceiptKey(input: DispatchInput): string | null {
+  const origin = input.origin;
+  if (!origin?.messageId?.trim()) return null;
+  const parts: unknown[] = [origin.channel, origin.accountId ?? "", origin.chatId, origin.messageId];
+  const card = input.imCardSubmission;
+  if (card) parts.push("card", origin.senderId, [card.deliveryId, card.behavior, card.text ?? null,
+    card.fields ? Object.entries(card.fields).sort(([a], [b]) => a < b ? -1 : 1) : null,
+    card.selections ? Object.entries(card.selections).sort(([a], [b]) => a < b ? -1 : 1) : null]);
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
 export interface ReplySink {
   send(origin: TriggerOrigin, text: string): Promise<string | null | void>;
   sendRequestCard?(origin: TriggerOrigin, card: ImRequestCard): Promise<string | null | undefined>;
@@ -107,6 +120,7 @@ export class SuperagentEngine {
   private permissionConfirmations = new Map<string, (r: WorkerResponse) => void>();
   private evalFailures = new Map<string, number>(); private evalErrors = new Map<string, number>(); private actionFailures = new Map<string, number>();
   private actionChain: Promise<void> = Promise.resolve(); private deliveryChain: Promise<void> = Promise.resolve();
+  private intakeChain: Promise<unknown> = Promise.resolve();
   workingDirProbe: WorkingDirProbe = nodeWorkingDirProbe;
   private workingDirIssue: string | null = null; private workingDirCheck: { key: string; at: number } | null = null;
   private sharedWorkspaceCache = new Map<string, PaseoWorkspaceHandle>();
@@ -150,7 +164,7 @@ export class SuperagentEngine {
     await this.store.ready;
     const k = this.store.get().tickets.find((x) => x.workerAgentId === agentId && ["running", "launching"].includes(x.status));
     if (!k || await this.syncWorkerPermissions(agentId)) return;
-    await this.settleTicketRun(k.id, outcome.kind === "completed" ? null : outcome.kind === "failed" ? outcome.error.message || "turn failed" : outcome.reason || "turn canceled");
+    await this.settleTicketRun(k.id, outcome.kind === "completed" ? null : outcome.kind === "failed" ? outcome.error.message || "turn failed" : outcome.reason || "turn canceled", agentId);
   }
 
   onStateChange(listener: (revision: string) => void): () => void {
@@ -217,9 +231,35 @@ export class SuperagentEngine {
   // ---------------------------------------------------------------- intake
 
   async dispatch(input: DispatchInput): Promise<{ threadId: string; triggerId: string; directDelivered: boolean; note: string | null }> {
+    const outcome = await this.serializeIntake(input, () => this.dispatchIncoming(input));
+    if (!outcome) throw new Error("empty task");
+    return outcome;
+  }
+
+  async resendTrigger(threadId: string, triggerId: string): Promise<Awaited<ReturnType<SuperagentEngine["dispatch"]>>> {
+    await this.store.ready;
+    const trigger = this.store.get().triggers.find((tr) => tr.id === triggerId && tr.threadId === threadId);
+    if (!trigger || !canResendTrigger(trigger)) throw new Error("Only manual user triggers without context or permission commands can resend");
+    const outcome = await this.intake({ threadId, task: trigger.text }, { status: "pending" }, null, trigger);
+    if (!outcome) throw new Error("empty task");
+    return outcome;
+  }
+
+  private serializeIntake<T>(input: DispatchInput, receive: () => Promise<T>): Promise<T> {
+    if (!input.origin) return receive();
+    const next = this.intakeChain.then(receive);
+    this.intakeChain = next.catch(() => {});
+    return next;
+  }
+
+  private async dispatchIncoming(input: DispatchInput, filteredReason?: string) {
+    await this.store.ready;
+    const receiptKey = imReceiptKey(input);
+    const receipt = receiptKey ? this.store.get().imReceipts.find((r) => r.key === receiptKey) : undefined;
+    if (receipt) return { threadId: receipt.threadId, triggerId: receipt.triggerId, directDelivered: false, note: "duplicate" };
+    if (filteredReason !== undefined) return this.intake(input, { status: "filtered", note: truncate(filteredReason, 200) }, receiptKey);
     if (input.origin && !input.context && !input.imCardSubmission && input.replyTo?.length
       && !parseApprovalCommand(input.task) && !parseImAnswerCommand(input.task)) {
-      await this.store.ready;
       const state = this.store.get(), chat = imConversationKey(input.origin);
       const quoted = input.replyTo.map((id) => state.imDeliveries.find((d) => d.workerRequest && imConversationKey(d.origin) === chat && d.sentMessageIds?.includes(id) && this.imDeliveryInConversation(state, d))).find(Boolean);
       if (quoted?.workerRequest && this.pendingImRequest(quoted.workerRequest)?.request.kind === "question") {
@@ -230,7 +270,7 @@ export class SuperagentEngine {
     const trimmed = input.task.trim();
     const command = this.paseo ? humanApprovalCommand({ kind, context: input.context ?? false, text: trimmed }) : null;
     const imCommand = this.paseo && imRequestCommand({ origin: input.origin, context: input.context ?? false, text: trimmed.slice(0, this.settingsValues.triggerMaxChars), imCardSubmission: input.imCardSubmission });
-    const outcome = await this.intake(input, command || imCommand ? { status: "delivered", note: "worker request response" } : { status: "pending" });
+    const outcome = await this.intake(input, command || imCommand ? { status: "delivered", note: "worker request response" } : { status: "pending" }, receiptKey);
     if (!outcome) throw new Error("empty task");
     if (command || imCommand) {
       const tr = this.store.get().triggers.find((x) => x.id === outcome.triggerId);
@@ -240,12 +280,12 @@ export class SuperagentEngine {
   }
 
   async dispatchFiltered(input: DispatchInput, reason: string): Promise<void> {
-    await this.intake(input, { status: "filtered", note: truncate(reason, 200) });
+    await this.serializeIntake(input, () => this.dispatchIncoming(input, reason));
   }
 
-  private async intake(input: DispatchInput, admission: { status: "pending" | "filtered" | "delivered"; note?: string }) {
+  private async intake(input: DispatchInput, admission: { status: "pending" | "filtered" | "delivered"; note?: string }, receiptKey: string | null, resend?: Trigger) {
     await this.store.ready;
-    const text = input.task.trim().slice(0, this.settingsValues.triggerMaxChars);
+    const text = resend ? resend.text : input.task.trim().slice(0, this.settingsValues.triggerMaxChars);
     if (!text) { if (admission.status === "pending") throw new Error("empty task"); return null; }
     const state = this.store.get(), received = this.now(), now = received.toISOString();
     const day = input.origin ? imDay(received) : undefined;
@@ -264,9 +304,6 @@ export class SuperagentEngine {
       if (!thread) throw new Error(`thread ${input.threadId} not found`);
     } else if (key) thread = state.threads.find((th) => th.key === key);
 
-    if (thread?.state === "closed" && admission.status === "pending") {
-      await this.store.update((next) => { const target = next.threads.find((th) => th.id === thread!.id); if (target) { target.state = "active"; target.updatedAt = new Date().toISOString(); } });
-    }
     if (!thread) {
       thread = { id: newId("thr"), key: key ?? `manual:${newId("k")}`, ...(day ? { imDay: day, imConversationKey: conv } : {}),
         title: (input.title?.trim() || text.split("\n")[0] || "task").slice(0, 120), state: "active", summary: null, createdAt: now, updatedAt: now };
@@ -279,29 +316,30 @@ export class SuperagentEngine {
       origin: input.origin ?? null, receivedAt: now, threadId: thread.id, quote: linked?.quote ?? null,
       imCardSubmission: admission.status !== "filtered" && input.origin && !input.context ? input.imCardSubmission : undefined,
       status: admission.status,
+      ...(resend ? { resendOf: resend.id } : {}),
       note: admission.status === "pending" ? (queuedBeforeStart ? QUEUED_BEFORE_START : null) : (admission.note ?? null),
     });
 
-    if (admission.status === "filtered") {
-      await this.store.update((next) => {
-        if (!next.threads.some((th) => th.id === thread!.id)) next.threads.push(thread!);
+    const direct = input.context || admission.status === "filtered" ? [] : this.subscribedTickets(state, thread.id).filter((k) => k.workerAgentId);
+    const update = input.origin ? this.store.durableUpdate.bind(this.store) : this.store.update.bind(this.store);
+    await update((next) => {
+      if (!next.threads.some((th) => th.id === thread!.id)) next.threads.push(thread!);
+      if (admission.status === "filtered") {
         const filtered = next.triggers.filter((tr) => tr.threadId === thread!.id && tr.status === "filtered").sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
         if (filtered.length >= MAX_FILTERED_TRIGGERS) {
           const drop = new Set(filtered.slice(0, filtered.length - MAX_FILTERED_TRIGGERS + 1).map((tr) => tr.id));
           next.triggers = next.triggers.filter((tr) => !drop.has(tr.id));
         }
-        next.triggers.push(trigger);
-      });
-      return null;
-    }
-
-    const direct = input.context ? [] : this.subscribedTickets(this.store.get(), thread.id).filter((k) => k.workerAgentId);
-    await this.store.update((next) => {
-      if (!next.threads.some((th) => th.id === thread!.id)) next.threads.push(thread!);
+      }
+      const target = next.threads.find((th) => th.id === thread!.id)!;
+      if (admission.status !== "filtered") {
+        if (target.state === "closed" && admission.status === "pending") target.state = "active";
+        target.updatedAt = now; target.lastActivityAt = now;
+      }
       next.triggers.push(trigger);
-      const target = next.threads.find((th) => th.id === thread!.id);
-      if (target) { target.updatedAt = now; target.lastActivityAt = now; }
+      if (receiptKey) next.imReceipts.push({ key: receiptKey, threadId: thread!.id, triggerId: trigger.id });
     });
+    if (admission.status === "filtered") return null;
     if (admission.status === "delivered") return { threadId: thread.id, triggerId: trigger.id, directDelivered: false, note: admission.note ?? null };
     if (queuedBeforeStart) return { threadId: thread.id, triggerId: trigger.id, directDelivered: false, note: "queued until the orchestrator engine starts" };
     if (direct.length && await this.deliverDirect(trigger, direct)) return { threadId: thread.id, triggerId: trigger.id, directDelivered: true, note: null };
@@ -735,7 +773,11 @@ export class SuperagentEngine {
         dec.outcome = "ignore"; dec.rationale = "Ticket unavailable in this conversation"; decisions.push(dec); actionRecords.push(null); continue;
       }
       if (a.action === "dispatch") {
-        const spec = Boolean(a.speculative) && s.speculativeEnabled;
+        if (a.speculative && !this.settingsValues.speculativeEnabled) {
+          dec.outcome = "ignore"; dec.rationale = "speculative execution is disabled";
+          decisions.push(dec); actionRecords.push(null); continue;
+        }
+        const spec = Boolean(a.speculative);
         if (spec && liveSpec >= MAX_SPECULATIVE_TICKETS) {
           dec.outcome = "ignore"; dec.rationale = `speculative dispatch "${truncate(a.title, 80)}" dropped: ${liveSpec} speculative tickets already running (limit ${MAX_SPECULATIVE_TICKETS})`;
           decisions.push(dec); actionRecords.push(null); continue;
@@ -744,7 +786,7 @@ export class SuperagentEngine {
         const choice = matchWorkerProfile(a.profile, s.workerProfiles, DEFAULT_WORKER_PROFILE);
         const ticket: Ticket = {
           id: newId("tkt"), threadId, title: a.title, mandate: a.mandate, status: "pending", workerAgentId: null, pendingRequests: [],
-          workspaceId: null, ownsWorkspace: null, branchName: null, profile: choice.profile, provider: null, startedAt: null, attempts: 0,
+          workspaceId: null, ownsWorkspace: null, branchName: null, profile: choice.profile, provider: null, startedAt: null, attempts: 0, attemptHistory: [],
           subscribed: spec ? false : !a.unsubscribe, follows: [], speculative: spec, report: null, lastError: null, createdAt: dec.createdAt, updatedAt: dec.createdAt,
         };
         dec.ticketId = ticket.id;
@@ -1012,6 +1054,7 @@ export class SuperagentEngine {
       const launch = await launchWorker(paseo, workerProvider, cur, {
         modeId, thinkingOptionId, workingDir, isolation: this.settingsValues.workerIsolation,
         instructionFiles: await this.instructionFilesFor(workingDir), background: this.settingsValues.workerBackground,
+        attempt: (cur.attemptHistory ?? []).length + 1,
         sharedWorkspace: this.settingsValues.workerIsolation === "shared" ? await this.sharedWorkspaceFor(workingDir, custom && cur.profile ? cur.profile : workspaceTitles(DEFAULT_WORKSPACE_TITLE)) : null,
       });
       let accepted = false;
@@ -1050,18 +1093,18 @@ export class SuperagentEngine {
       this.watchedTickets.delete(ticketId);
       const cur = this.store.get().tickets.find((x) => x.id === ticketId);
       if (!this.primed || cur?.workerAgentId !== agentId || cur.attempts !== attempt || await this.syncWorkerPermissions(agentId)) return;
-      if (res.status === "idle") await this.settleTicketRun(ticketId, null);
-      else if (res.status === "error") await this.settleTicketRun(ticketId, res.error ?? "turn failed");
+      if (res.status === "idle") await this.settleTicketRun(ticketId, null, agentId);
+      else if (res.status === "error") await this.settleTicketRun(ticketId, res.error ?? "turn failed", agentId);
       else if (res.status === "permission") this.watchTicket(ticketId);
     }).catch((e) => { console.error("[superagent] worker watch failed", e); if (this.watchedTickets.get(ticketId) === token) this.watchedTickets.delete(ticketId); });
   }
 
-  private async settleTicketRun(ticketId: string, failure: string | null): Promise<void> {
-    this.watchedTickets.delete(ticketId);
+  private async settleTicketRun(ticketId: string, failure: string | null, expectedAgentId?: string): Promise<void> {
     const paseo = this.requirePaseo(), k = this.store.get().tickets.find((x) => x.id === ticketId);
-    if (!k || !["running", "launching"].includes(k.status)) return;
-    if (k.workerAgentId && await this.syncWorkerPermissions(k.workerAgentId)) return;
+    if (!k || (expectedAgentId && k.workerAgentId !== expectedAgentId) || !["running", "launching"].includes(k.status)) return;
     const { attempts: attempt, startedAt, workerAgentId } = k, done = failure === null;
+    if (workerAgentId && await this.syncWorkerPermissions(workerAgentId)) return;
+    this.watchedTickets.delete(ticketId);
     const report = workerAgentId ? await harvestReport(paseo, workerAgentId) : null, now = new Date().toISOString();
     let settled = false;
     await this.patchTicket(ticketId, (target, next) => {
@@ -1311,10 +1354,10 @@ export class SuperagentEngine {
           const ref = await bounded(() => paseo.agents.ref(agentId).refresh(), "Worker refresh");
           if (ref?.agent.pendingPermissions?.length) { await this.syncWorkerPermissions(agentId); continue; }
           const { status } = ref?.agent ?? {}, timedOut = Date.now() - (k.startedAt ? Date.parse(k.startedAt) : Date.now()) > this.settingsValues.workerTimeoutMin * 60_000;
-          if (ref?.agent.archivedAt) { acted++; await this.settleTicketRun(k.id, "worker agent was archived"); }
-          else if (status === "idle") { acted++; await this.settleTicketRun(k.id, null); }
-          else if (status === "error") { acted++; await this.settleTicketRun(k.id, ref?.agent.lastError ?? "worker reported error"); }
-          else if (status === "running" && timedOut) { acted++; await bounded(() => paseo.agents.ref(agentId).reload(), "Worker interrupt").catch((e) => console.error("[superagent] worker timeout reload failed", e)); await this.settleTicketRun(k.id, `exceeded ${this.settingsValues.workerTimeoutMin}min runtime`); }
+          if (ref?.agent.archivedAt) { acted++; await this.settleTicketRun(k.id, "worker agent was archived", agentId); }
+          else if (status === "idle") { acted++; await this.settleTicketRun(k.id, null, agentId); }
+          else if (status === "error") { acted++; await this.settleTicketRun(k.id, ref?.agent.lastError ?? "worker reported error", agentId); }
+          else if (status === "running" && timedOut) { acted++; await bounded(() => paseo.agents.ref(agentId).reload(), "Worker interrupt").catch((e) => console.error("[superagent] worker timeout reload failed", e)); await this.settleTicketRun(k.id, `exceeded ${this.settingsValues.workerTimeoutMin}min runtime`, agentId); }
           else if (status === "running") this.watchTicket(k.id);
         } catch (e) { console.error("[superagent] watchdog refresh failed", agentId, e); }
       }
@@ -1363,15 +1406,36 @@ export class SuperagentEngine {
   }
 
   async retryTicket(ticketId: string, check: () => void = () => {}): Promise<void> {
+    await this.store.ready;
     const paseo = this.requirePaseo(), k = this.store.get().tickets.find((x) => x.id === ticketId);
     if (!k) throw new Error("ticket not found");
     if (k.retireRequested || this.retiringTickets.has(ticketId)) throw new Error("Worker is retiring; retry after cleanup completes");
     if (!TERMINAL_TICKET_STATUSES.includes(k.status)) throw new Error(`ticket is ${k.status}; only failed/canceled/completed tickets retry`);
-    await this.patchTicket(ticketId, (x, next) => { Object.assign(x, { status: "pending", attempts: 0, report: null, lastError: null, subscribed: true, updatedAt: new Date().toISOString() }); clearWorkerRequests(next, x); });
-    this.watchedTickets.delete(ticketId);
-    if (k.workerAgentId) await retireWorker(paseo, k, true);
-    check();
-    await this.startTicket(ticketId);
+    this.retiringTickets.add(ticketId);
+    try {
+      check();
+      const previous = { ...k };
+      this.watchedTickets.delete(ticketId);
+      // Retry retains the worktree and must surface archive errors, unlike best-effort cleanup.
+      if (previous.workerAgentId) await bounded(() => paseo.agents.ref(previous.workerAgentId!).archive(), "retry Worker archive");
+      check();
+      await this.store.durableUpdate((next) => {
+        check();
+        const x = next.tickets.find((ticket) => ticket.id === ticketId);
+        if (!x || !TERMINAL_TICKET_STATUSES.includes(x.status) || x.workerAgentId !== previous.workerAgentId
+          || next.threads.find((th) => th.id === x.threadId)?.state !== "active") throw new Error("Ticket or thread changed during retry");
+        const history = x.attemptHistory ?? [];
+        x.attemptHistory = [...history, { attempt: history.length + 1, workerAgentId: previous.workerAgentId ?? null,
+          workspaceId: previous.workspaceId ?? null, ownsWorkspace: previous.ownsWorkspace ?? null, branchName: previous.branchName ?? null,
+          status: previous.status, startedAt: previous.startedAt ?? null, finishedAt: previous.updatedAt, lastError: previous.lastError ?? null,
+          report: previous.report ?? null, provider: previous.provider ?? null }];
+        Object.assign(x, { status: "pending", workerAgentId: null, workspaceId: null, ownsWorkspace: null, branchName: null, provider: null,
+          startedAt: null, attempts: 0, report: null, lastError: null, subscribed: true, requestWaitSince: null, requestWaitNotifiedAt: null,
+          updatedAt: new Date().toISOString() });
+        clearWorkerRequests(next, x);
+      });
+      await this.startTicket(ticketId);
+    } finally { this.retiringTickets.delete(ticketId); }
   }
 
   async closeThread(threadId: string): Promise<void> {
@@ -1490,12 +1554,13 @@ export class SuperagentEngine {
 
   chatTabs(): ChatTabs {
     const state = this.store.get();
-    return state.kv.chatTabs ? pruneChatTabs(state.kv.chatTabs, new Set(state.threads.map((th) => th.id))) : defaultChatTabs(state.threads, state.triggers);
+    const tabs = state.kv.chatTabs ? pruneChatTabs(state.kv.chatTabs, new Set(state.threads.map((th) => th.id))) : defaultChatTabs(state.threads, state.triggers);
+    return { ...tabs, titles: tabs.titles ?? {} };
   }
 
   async saveChatTabs(tabs: ChatTabs): Promise<void> {
     await this.store.ready;
-    await this.store.update((next) => { next.kv = { ...next.kv, chatTabs: pruneChatTabs(tabs, new Set(next.threads.map((th) => th.id))) }; });
+    await this.store.update((next) => { const pruned = pruneChatTabs(tabs, new Set(next.threads.map((th) => th.id))); next.kv = { ...next.kv, chatTabs: { ...pruned, titles: pruned.titles ?? {} } }; });
   }
 
   // ------------------------------------------------------------- helpers
